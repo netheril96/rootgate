@@ -5,6 +5,7 @@ description: >-
   `rootgate run`. Use whenever a task requires root privileges (e.g., systemctl,
   journalctl, package management, or editing root-owned files) instead of `sudo`
   or `run0`, which require a controlling TTY or Polkit session.
+disable-model-invocation: true
 ---
 
 # Using `rootgate run` for Privileged Commands
