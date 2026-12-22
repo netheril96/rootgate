@@ -72,6 +72,10 @@ pub struct OperatorSignals {
     pub shutdown_rx: watch::Receiver<bool>,
     /// Becomes `true` when `--auto-only` (`StopAccepting`) expires.
     pub auto_only_expired_rx: watch::Receiver<bool>,
+    /// Set to `true` by the server when external shutdown (`SIGINT`/`SIGTERM`) begins,
+    /// instructing `OperatorActor` to deny any active/queued prompts with
+    /// `ServerShuttingDown` while continuing to flush console logs until `stop_actor_tx`.
+    pub begin_shutdown_tx: watch::Sender<bool>,
     /// Set to `true` by the server once listener + in-flight commands have drained,
     /// allowing `OperatorActor` to flush remaining logs and exit.
     pub stop_actor_tx: watch::Sender<bool>,
@@ -144,6 +148,8 @@ pub struct OperatorActor {
     active_commands: Arc<AtomicUsize>,
     shutdown_tx: watch::Sender<bool>,
     auto_only_expired_tx: watch::Sender<bool>,
+    begin_shutdown_rx: watch::Receiver<bool>,
+    begin_shutdown_handled: bool,
     stop_actor_rx: watch::Receiver<bool>,
     shutdown_reason: Option<DenyReason>,
 }
@@ -161,6 +167,7 @@ impl OperatorActor {
         let (log_tx, log_rx) = mpsc::channel(MAX_LOG_QUEUE);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (auto_only_expired_tx, auto_only_expired_rx) = watch::channel(false);
+        let (begin_shutdown_tx, begin_shutdown_rx) = watch::channel(false);
         let (stop_actor_tx, stop_actor_rx) = watch::channel(false);
 
         let actor = Self {
@@ -175,6 +182,8 @@ impl OperatorActor {
             active_commands,
             shutdown_tx,
             auto_only_expired_tx,
+            begin_shutdown_rx,
+            begin_shutdown_handled: false,
             stop_actor_rx,
             shutdown_reason: None,
         };
@@ -185,6 +194,7 @@ impl OperatorActor {
         let signals = OperatorSignals {
             shutdown_rx,
             auto_only_expired_rx,
+            begin_shutdown_tx,
             stop_actor_tx,
         };
         (actor, handle, signals)
@@ -198,6 +208,9 @@ impl OperatorActor {
             if *self.stop_actor_rx.borrow_and_update() {
                 break;
             }
+            if !self.begin_shutdown_handled && *self.begin_shutdown_rx.borrow_and_update() {
+                self.handle_server_begin_shutdown();
+            }
 
             let next_expiry = self.policy.next_expiry();
             let has_stdin = self.stdin_rx.is_some();
@@ -206,6 +219,11 @@ impl OperatorActor {
                 changed = self.stop_actor_rx.changed() => {
                     if changed.is_err() || *self.stop_actor_rx.borrow_and_update() {
                         break;
+                    }
+                }
+                changed = self.begin_shutdown_rx.changed(), if !self.begin_shutdown_handled => {
+                    if changed.is_err() || *self.begin_shutdown_rx.borrow_and_update() {
+                        self.handle_server_begin_shutdown();
                     }
                 }
                 log_opt = self.log_rx.recv(), if self.log_open => {
@@ -421,8 +439,13 @@ impl OperatorActor {
         ));
 
         loop {
-            if *req.cancelled.borrow_and_update() || req.reply_tx.is_closed() {
-                self.handle_active_prompt_cancelled(req.request_id).await;
+            if !self.begin_shutdown_handled && *self.begin_shutdown_rx.borrow_and_update() {
+                self.write_line(&format!(
+                    "\n[rootgate] server shutting down; denying pending request #{}",
+                    req.request_id
+                ));
+                self.deny_with_audit(req, DenyReason::ServerShuttingDown);
+                self.handle_server_begin_shutdown();
                 return;
             }
             if *self.stop_actor_rx.borrow_and_update() {
@@ -430,13 +453,22 @@ impl OperatorActor {
                 self.deny_with_audit(req, DenyReason::ServerShuttingDown);
                 return;
             }
+            if *req.cancelled.borrow_and_update() || req.reply_tx.is_closed() {
+                self.handle_active_prompt_cancelled(req.request_id).await;
+                return;
+            }
 
             tokio::select! {
                 biased;
 
-                changed = req.cancelled.changed() => {
-                    if changed.is_err() || *req.cancelled.borrow_and_update() {
-                        self.handle_active_prompt_cancelled(req.request_id).await;
+                changed = self.begin_shutdown_rx.changed(), if !self.begin_shutdown_handled => {
+                    if changed.is_err() || *self.begin_shutdown_rx.borrow_and_update() {
+                        self.write_line(&format!(
+                            "\n[rootgate] server shutting down; denying pending request #{}",
+                            req.request_id
+                        ));
+                        self.deny_with_audit(req, DenyReason::ServerShuttingDown);
+                        self.handle_server_begin_shutdown();
                         return;
                     }
                 }
@@ -444,6 +476,12 @@ impl OperatorActor {
                     if changed.is_err() || *self.stop_actor_rx.borrow_and_update() {
                         self.write_line("");
                         self.deny_with_audit(req, DenyReason::ServerShuttingDown);
+                        return;
+                    }
+                }
+                changed = req.cancelled.changed() => {
+                    if changed.is_err() || *req.cancelled.borrow_and_update() {
+                        self.handle_active_prompt_cancelled(req.request_id).await;
                         return;
                     }
                 }
@@ -541,12 +579,24 @@ impl OperatorActor {
         ));
 
         loop {
+            if !self.begin_shutdown_handled && *self.begin_shutdown_rx.borrow_and_update() {
+                self.write_line("");
+                self.handle_server_begin_shutdown();
+                return;
+            }
             if self.stdin_rx.is_none() || *self.stop_actor_rx.borrow_and_update() {
                 return;
             }
             tokio::select! {
                 biased;
 
+                changed = self.begin_shutdown_rx.changed(), if !self.begin_shutdown_handled => {
+                    if changed.is_err() || *self.begin_shutdown_rx.borrow_and_update() {
+                        self.write_line("");
+                        self.handle_server_begin_shutdown();
+                        return;
+                    }
+                }
                 changed = self.stop_actor_rx.changed() => {
                     if changed.is_err() || *self.stop_actor_rx.borrow_and_update() {
                         return;
@@ -579,6 +629,17 @@ impl OperatorActor {
                 }
             }
         }
+    }
+
+    fn handle_server_begin_shutdown(&mut self) {
+        self.begin_shutdown_handled = true;
+        if self.shutdown_reason.is_none() {
+            self.shutdown_reason = Some(DenyReason::ServerShuttingDown);
+        }
+        let reason = self
+            .shutdown_reason
+            .unwrap_or(DenyReason::ServerShuttingDown);
+        self.drain_queued_approvals(reason);
     }
 
     fn trigger_operator_shutdown(&mut self, reason: DenyReason) {
